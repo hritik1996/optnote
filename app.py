@@ -22,7 +22,15 @@ if os.path.exists(_env_file):
     except Exception:
         pass
 
+import importlib
 import db_manager
+if not hasattr(db_manager, "get_all_topics_with_counts") or not hasattr(db_manager, "get_sources_overview"):
+    db_manager = importlib.reload(db_manager)
+
+import mcq_parser
+if not hasattr(mcq_parser, "format_study_notes_html"):
+    mcq_parser = importlib.reload(mcq_parser)
+
 from mcq_parser import (
     extract_text_from_pdf,
     parse_mcq_text,
