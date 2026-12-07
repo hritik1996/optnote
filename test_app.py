@@ -580,5 +580,51 @@ Hindi: SBI कार्ड और Google Pay ने कौन-सा कार�
         if len(qs_oldest) >= 2:
             self.assertLessEqual(qs_oldest[0]["db_id"], qs_oldest[-1]["db_id"], "Oldest first must return ascending IDs")
 
+    def test_multi_pdf_same_subject_combined_and_large_limit(self):
+        import db_manager
+        db_manager.init_db()
+
+        sub_name = "Banking & Financial Awareness"
+        q_part1 = [{
+            "question_text": "Multi-PDF Test Q1: Which bank is the lender of last resort?",
+            "options": {"A": "SBI", "B": "RBI", "C": "NABARD", "D": "SIDBI"},
+            "correct_answer": "B",
+            "topic": "Banking Systems"
+        }]
+        q_part2 = [{
+            "question_text": "Multi-PDF Test Q2: What does SLR stand for in banking?",
+            "options": {"A": "Statutory Liquidity Ratio", "B": "Simple Loan Rate", "C": "Standard Lending Reserve", "D": "State Liquidity Ratio"},
+            "correct_answer": "A",
+            "topic": "Banking Systems"
+        }]
+
+        res1 = db_manager.save_parsed_questions(
+            q_part1, source_name="banking_part1.pdf", subject_name=sub_name, file_bytes=b"pdf-bytes-part-1"
+        )
+        res2 = db_manager.save_parsed_questions(
+            q_part2, source_name="banking_part2.pdf", subject_name=sub_name, file_bytes=b"pdf-bytes-part-2"
+        )
+        self.assertEqual(res1["total"], 1)
+        self.assertEqual(res2["total"], 1)
+
+        sub_id = db_manager.get_or_create_subject(sub_name)
+        sources = db_manager.get_sources_overview(subject_id=sub_id)
+        src_names = [s["file_name"] for s in sources]
+        self.assertIn("banking_part1.pdf", src_names)
+        self.assertIn("banking_part2.pdf", src_names)
+
+        # Combined query for the subject with limit=300
+        combined_qs, total_sub = db_manager.search_questions(subject_id=sub_id, limit=300, order_by="newest")
+        self.assertGreaterEqual(total_sub, 2)
+        combined_texts = [q["question_text"] for q in combined_qs]
+        self.assertTrue(any("Multi-PDF Test Q1" in t for t in combined_texts))
+        self.assertTrue(any("Multi-PDF Test Q2" in t for t in combined_texts))
+
+        # Verify source_file tag and source_id filtering
+        src1_id = next(s["id"] for s in sources if s["file_name"] == "banking_part1.pdf")
+        filtered_qs, filtered_total = db_manager.search_questions(subject_id=sub_id, source_id=src1_id, limit=300)
+        self.assertEqual(filtered_total, 1)
+        self.assertEqual(filtered_qs[0]["source_file"], "banking_part1.pdf")
+
 if __name__ == "__main__":
     unittest.main()

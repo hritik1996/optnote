@@ -500,6 +500,89 @@ else:
         st.info(f"Question {q_num} • {topic}")
         st.markdown(notes_html, unsafe_allow_html=True)
 
+def get_subject_choices() -> List[str]:
+    """Returns combined list of DB subjects and default subjects for upload dropdowns."""
+    defaults = [
+        "Banking & Financial Awareness",
+        "Computer Knowledge",
+        "English Language & Comprehension",
+        "General Studies & Static GK",
+        "Quantitative Aptitude",
+        "General / Mixed"
+    ]
+    try:
+        db_subs = [s["name"] for s in db_manager.get_subjects_overview()]
+        merged = []
+        for s in db_subs + defaults:
+            if s and s not in merged:
+                merged.append(s)
+        return merged
+    except Exception:
+        return defaults
+
+def process_uploaded_batch_files(
+    uploaded_files: list,
+    file_kind: str,
+    subject_name: str,
+    sync_to_db: bool,
+    deduplicate_across_files: bool = True
+):
+    """
+    Parses one or more uploaded PDF/CSV files for the same subject/genre,
+    syncs each to PostgreSQL/SQLite if requested, combines all questions,
+    and optionally removes duplicates across files.
+    Returns: (combined_questions, file_summaries, skipped_dups_count, db_totals)
+    """
+    combined = []
+    seen_hashes = set()
+    skipped_dups = 0
+    file_summaries = []
+    db_totals = {"inserted": 0, "updated": 0, "duplicates": 0}
+
+    for up_file in uploaded_files:
+        if file_kind == "pdf":
+            raw_text = extract_text_from_pdf(up_file)
+            parsed = parse_mcq_text(raw_text)
+        else:
+            parsed = parse_csv_file(up_file)
+
+        if not parsed:
+            file_summaries.append({"name": up_file.name, "parsed": 0, "added": 0})
+            continue
+
+        for q in parsed:
+            q["source_file"] = up_file.name
+            q["subject"] = subject_name
+
+        if sync_to_db:
+            db_res = db_manager.save_parsed_questions(
+                questions=parsed,
+                source_name=up_file.name,
+                subject_name=subject_name,
+                user_id=st.session_state.user_id,
+                file_bytes=up_file.getvalue()
+            )
+            db_totals["inserted"] += db_res.get("inserted", 0)
+            db_totals["updated"] += db_res.get("updated", 0)
+            db_totals["duplicates"] += db_res.get("duplicates", 0)
+
+        added_from_file = 0
+        for q in parsed:
+            if deduplicate_across_files:
+                q_hash = q.get("content_hash") or db_manager.compute_content_hash(
+                    q.get("question_text", ""), q.get("options", {})
+                )
+                if q_hash in seen_hashes:
+                    skipped_dups += 1
+                    continue
+                seen_hashes.add(q_hash)
+            combined.append(q)
+            added_from_file += 1
+
+        file_summaries.append({"name": up_file.name, "parsed": len(parsed), "added": added_from_file})
+
+    return combined, file_summaries, skipped_dups, db_totals
+
 
 
 # ==========================================
@@ -697,102 +780,134 @@ if st.session_state.screen == "upload":
         "🚀 Instant Demo Test (20 Qs)"
     ])
 
-    # Tab 1: Upload PDF
+    # Tab 1: Upload PDF (Supports Multiple PDFs for same Subject / Genre)
     with tab_pdf:
-        st.markdown("##### Upload your Question Paper / Test Series PDF")
-        st.caption("Supports PyMuPDF extraction with intelligent header/footer, shift tag, and exam trap analysis.")
-        
+        st.markdown("##### Upload One or Multiple Exam PDFs (Same Subject / Genre)")
+        st.caption("Upload multiple PDFs of the same subject/genre at once to combine all questions into one unified set, or sync them to PostgreSQL to browse together anytime.")
+
+        avail_subjects = get_subject_choices()
+        custom_opt_label = "➕ Custom Subject / Genre..."
         col_sub_p1, col_sub_p2 = st.columns([1.2, 1])
         with col_sub_p1:
-            pdf_subject = st.selectbox(
-                "Assign Subject / Category:",
-                ["General / Mixed", "Computer Knowledge", "Banking & Financial Awareness", "English Language & Comprehension", "General Studies & Static GK", "Quantitative Aptitude"],
+            pdf_subject_choice = st.selectbox(
+                "Assign Subject / Genre (एक ही Subject चुनें):",
+                avail_subjects + [custom_opt_label],
                 key="pdf_subject_sel"
             )
+            if pdf_subject_choice == custom_opt_label:
+                custom_pdf_sub = st.text_input("Enter Custom Subject / Genre Name:", placeholder="e.g. Reasoning, Current Affairs 2026...", key="custom_pdf_sub_input").strip()
+                pdf_subject = custom_pdf_sub or "General / Mixed"
+            else:
+                pdf_subject = pdf_subject_choice
         with col_sub_p2:
             pdf_sync = st.checkbox("💾 Sync & De-duplicate to PostgreSQL", value=True, key="pdf_sync_check")
+            pdf_dedup = st.checkbox("🧹 Skip Duplicate Questions Across PDFs", value=True, key="pdf_dedup_check")
 
-        uploaded_file = st.file_uploader(
-            "Choose a PDF file",
+        uploaded_files = st.file_uploader(
+            "Choose PDF file(s) — Select multiple PDFs together",
             type=["pdf"],
-            help="Upload any competitive exam PDF (SSC CGL, UPSC, Bank PO, NDA, CDS, etc.)"
+            accept_multiple_files=True,
+            help="Upload one or multiple competitive exam PDFs (SSC CGL, UPSC, Bank PO, Computer, etc.) of the same subject."
         )
-        if uploaded_file is not None:
-            if st.button("📥 Parse and Load Questions from PDF", type="primary", use_container_width=True):
-                with st.spinner("Extracting text, cleaning shift metadata, and analyzing exam traps..."):
+        if uploaded_files:
+            file_names_preview = ", ".join(f"`{f.name}`" for f in uploaded_files)
+            st.info(f"📄 **{len(uploaded_files)} PDF(s) selected** for **{pdf_subject}**: {file_names_preview}")
+            if st.button(f"📥 Parse & Combine {len(uploaded_files)} PDF(s)", type="primary", use_container_width=True):
+                with st.spinner(f"Extracting text & combining questions from {len(uploaded_files)} PDF(s)..."):
                     try:
-                        raw_text = extract_text_from_pdf(uploaded_file)
-                        parsed = parse_mcq_text(raw_text)
-                        if parsed:
+                        combined, file_summaries, skipped_dups, db_totals = process_uploaded_batch_files(
+                            uploaded_files=uploaded_files,
+                            file_kind="pdf",
+                            subject_name=pdf_subject,
+                            sync_to_db=pdf_sync,
+                            deduplicate_across_files=pdf_dedup
+                        )
+                        if combined:
                             if pdf_sync:
-                                db_res = db_manager.save_parsed_questions(
-                                    questions=parsed,
-                                    source_name=uploaded_file.name,
-                                    subject_name=pdf_subject,
-                                    user_id=st.session_state.user_id,
-                                    file_bytes=uploaded_file.getvalue()
+                                st.toast(
+                                    f"💾 Synced {len(uploaded_files)} PDF(s) to DB: {db_totals['inserted']} new, {db_totals['duplicates']} duplicates skipped, {db_totals['updated']} updated!",
+                                    icon="🗄️"
                                 )
-                                st.toast(f"💾 Synced to DB: {db_res['inserted']} new, {db_res['duplicates']} duplicates skipped, {db_res['updated']} updated!", icon="🗄️")
-
-                            st.session_state.questions = prepare_questions_list(parsed)
+                            summary_str = " | ".join(f"{fs['name']}: {fs['added']} Qs" for fs in file_summaries)
+                            dup_note = f" ({skipped_dups} cross-PDF duplicates skipped)" if skipped_dups else ""
+                            st.session_state.questions = prepare_questions_list(combined)
                             st.session_state.questions_prepared = True
                             st.session_state.user_answers = {}
                             st.session_state.current_batch_idx = 0
                             st.session_state.screen = "batch_setup"
-                            st.session_state.active_source = f"PDF: {uploaded_file.name}"
+                            if len(uploaded_files) == 1:
+                                st.session_state.active_source = f"PDF ({pdf_subject}): {uploaded_files[0].name}"
+                            else:
+                                st.session_state.active_source = f"{pdf_subject} ({len(uploaded_files)} PDFs combined: {summary_str}{dup_note})"
                             st.rerun()
                         else:
-                            st.error("No structured MCQs could be parsed. Check PDF formatting or try pasting raw text.", icon="⚠️")
+                            st.error("No structured MCQs could be parsed from the uploaded PDF(s). Check PDF formatting or try pasting raw text.", icon="⚠️")
                     except Exception as e:
-                        st.error(f"Error parsing PDF: {str(e)}", icon="❌")
+                        st.error(f"Error parsing PDF(s): {str(e)}", icon="❌")
 
-    # Tab 2: Upload CSV / Spreadsheet
+    # Tab 2: Upload CSV / Spreadsheet (Supports Multiple CSVs too)
     with tab_csv:
-        st.markdown("##### Upload your Question Bank CSV / Spreadsheet")
+        st.markdown("##### Upload One or Multiple Question Bank CSVs / Spreadsheets")
         st.caption("Supports Financial Awareness, Banking, bilingual questions (English + Hindi), options, and custom study notes columns.")
-        
+
+        avail_subjects_csv = get_subject_choices()
+        custom_csv_label = "➕ Custom Subject / Genre..."
         col_sub_c1, col_sub_c2 = st.columns([1.2, 1])
         with col_sub_c1:
-            csv_subject = st.selectbox(
+            csv_subject_choice = st.selectbox(
                 "Assign Subject / Category:",
-                ["Banking & Financial Awareness", "Computer Knowledge", "English Language & Comprehension", "General Studies & Static GK", "Quantitative Aptitude", "General / Mixed"],
+                avail_subjects_csv + [custom_csv_label],
                 key="csv_subject_sel"
             )
+            if csv_subject_choice == custom_csv_label:
+                custom_csv_sub = st.text_input("Enter Custom Subject / Genre Name:", placeholder="e.g. Current Affairs 2026...", key="custom_csv_sub_input").strip()
+                csv_subject = custom_csv_sub or "Banking & Financial Awareness"
+            else:
+                csv_subject = csv_subject_choice
         with col_sub_c2:
             csv_sync = st.checkbox("💾 Sync & De-duplicate to PostgreSQL", value=True, key="csv_sync_check")
+            csv_dedup = st.checkbox("🧹 Skip Duplicate Questions Across CSVs", value=True, key="csv_dedup_check")
 
-        uploaded_csv = st.file_uploader(
-            "Choose a CSV / TSV file",
+        uploaded_csvs = st.file_uploader(
+            "Choose CSV / TSV file(s)",
             type=["csv", "tsv", "txt"],
-            help="Upload CSV with questions, options, answers, and study notes/descriptions."
+            accept_multiple_files=True,
+            help="Upload one or more CSVs with questions, options, answers, and study notes/descriptions."
         )
-        if uploaded_csv is not None:
-            if st.button("📥 Parse and Load Questions from CSV", type="primary", use_container_width=True):
-                with st.spinner("Reading spreadsheet, detecting bilingual questions, and extracting study notes..."):
+        if uploaded_csvs:
+            csv_names_preview = ", ".join(f"`{f.name}`" for f in uploaded_csvs)
+            st.info(f"📊 **{len(uploaded_csvs)} CSV(s) selected** for **{csv_subject}**: {csv_names_preview}")
+            if st.button(f"📥 Parse & Combine {len(uploaded_csvs)} CSV(s)", type="primary", use_container_width=True):
+                with st.spinner("Reading spreadsheets, detecting bilingual questions, and extracting study notes..."):
                     try:
-                        parsed = parse_csv_file(uploaded_csv)
-                        if parsed:
+                        combined, file_summaries, skipped_dups, db_totals = process_uploaded_batch_files(
+                            uploaded_files=uploaded_csvs,
+                            file_kind="csv",
+                            subject_name=csv_subject,
+                            sync_to_db=csv_sync,
+                            deduplicate_across_files=csv_dedup
+                        )
+                        if combined:
                             if csv_sync:
-                                db_res = db_manager.save_parsed_questions(
-                                    questions=parsed,
-                                    source_name=uploaded_csv.name,
-                                    subject_name=csv_subject,
-                                    user_id=st.session_state.user_id,
-                                    file_bytes=uploaded_csv.getvalue()
+                                st.toast(
+                                    f"💾 Synced to DB: {db_totals['inserted']} new, {db_totals['duplicates']} duplicates skipped, {db_totals['updated']} updated!",
+                                    icon="🗄️"
                                 )
-                                st.toast(f"💾 Synced to DB: {db_res['inserted']} new, {db_res['duplicates']} duplicates skipped, {db_res['updated']} updated!", icon="🗄️")
-
-                            st.session_state.questions = prepare_questions_list(parsed)
+                            summary_str = " | ".join(f"{fs['name']}: {fs['added']} Qs" for fs in file_summaries)
+                            st.session_state.questions = prepare_questions_list(combined)
                             st.session_state.questions_prepared = True
                             st.session_state.user_answers = {}
                             st.session_state.current_batch_idx = 0
                             st.session_state.screen = "batch_setup"
-                            st.session_state.active_source = f"CSV: {uploaded_csv.name}"
+                            if len(uploaded_csvs) == 1:
+                                st.session_state.active_source = f"CSV ({csv_subject}): {uploaded_csvs[0].name}"
+                            else:
+                                st.session_state.active_source = f"{csv_subject} ({len(uploaded_csvs)} CSVs combined: {summary_str})"
                             st.rerun()
                         else:
-                            st.error("No questions could be parsed from the CSV. Please check formatting.", icon="⚠️")
+                            st.error("No questions could be parsed from the CSV(s). Please check formatting.", icon="⚠️")
                     except Exception as e:
-                        st.error(f"Error parsing CSV: {str(e)}", icon="❌")
+                        st.error(f"Error parsing CSV(s): {str(e)}", icon="❌")
 
     # Tab 3: Paste Raw Text
     with tab_text:
@@ -901,11 +1016,18 @@ if st.session_state.screen == "upload":
         # -------------------------------------------------------------
         st.markdown("###### 🏷️ Topic Grid — Select a Topic to Practice (विषय ग्रिड)")
 
-        col_sub_f1, col_sub_f2 = st.columns([1.5, 2.5])
+        col_sub_f1, col_sub_f2 = st.columns([1.5, 1.5])
         with col_sub_f1:
-            sub_filter_options = [("All Subjects (सभी विषय)", None)] + [(f"{s['icon']} {s['name']}", s['id']) for s in overview]
-            grid_sub_sel = st.selectbox("Filter Topics by Subject:", [o[0] for o in sub_filter_options], key="grid_sub_filter")
+            sub_filter_options = [("All Subjects (सभी विषय)", None)] + [(f"{s['icon']} {s['name']} ({s['question_count']} Qs)", s['id']) for s in overview]
+            grid_sub_sel = st.selectbox("Filter Topics by Subject (Genre):", [o[0] for o in sub_filter_options], key="grid_sub_filter")
             grid_sub_id = next(o[1] for o in sub_filter_options if o[0] == grid_sub_sel)
+        with col_sub_f2:
+            sources_list = db_manager.get_sources_overview(subject_id=grid_sub_id)
+            source_filter_options = [(f"📚 All PDFs / Sources Combined ({len(sources_list)} files)", None)] + [
+                (f"📄 {src['file_name']} ({src['question_count']} Qs)", src['id']) for src in sources_list
+            ]
+            grid_src_sel = st.selectbox("Filter by Uploaded PDF / Source:", [o[0] for o in source_filter_options], key="grid_src_filter")
+            grid_src_id = next(o[1] for o in source_filter_options if o[0] == grid_src_sel)
 
         if grid_sub_id:
             display_topics = [t for t in all_topics if t.get("subject_id") == grid_sub_id]
@@ -971,7 +1093,7 @@ if st.session_state.screen == "upload":
         with col_traps:
             traps_only = st.checkbox("🔥 Traps Only", value=False, key="grid_trap_only_check")
         with col_limit:
-            limit_choice = st.selectbox("Load Limit:", [10, 20, 50, 100, 200, "All"], index=2, key="grid_limit_choice")
+            limit_choice = st.selectbox("Load Limit:", [10, 25, 50, 100, 200, 300, 500, "All"], index=3, key="grid_limit_choice")
 
         order_by_map = {
             "⚡ Newest First (सबसे नए पहले)": "newest",
@@ -989,7 +1111,8 @@ if st.session_state.screen == "upload":
             topic_id=st.session_state.selected_grid_topic_id,
             trap_only=traps_only,
             limit=max_q_limit,
-            order_by=order_by_key
+            order_by=order_by_key,
+            source_id=grid_src_id
         )
 
         st.info(f"📊 Found **{total_matched:,} matching questions** for **{active_topic_label}** • Showing **{len(db_qs)}** (Sorted: **{sort_choice.split('(')[0].strip()}**)")
@@ -1012,17 +1135,35 @@ if st.session_state.screen == "upload":
                         st.session_state.selected_grid_topic_name = "All Topics (सभी विषय)"
                         st.rerun()
 
-            # Interactive Questions Preview
+            # Interactive Questions Preview (with clean pagination when >50 questions loaded)
             with st.expander(f"👁️ View Matching Questions ({len(db_qs)} Loaded — Scroll & Review)", expanded=True):
-                for idx, q_item in enumerate(db_qs, 1):
+                preview_qs = db_qs
+                start_preview_num = 1
+                if len(db_qs) > 50:
+                    preview_mode_col1, preview_mode_col2 = st.columns([1.2, 2])
+                    with preview_mode_col1:
+                        preview_per_page = st.selectbox("Preview Per Page:", [50, 100, 200, 300, "All"], index=0, key="grid_preview_per_page")
+                    if preview_per_page != "All":
+                        p_size = int(preview_per_page)
+                        total_pages = math.ceil(len(db_qs) / p_size)
+                        with preview_mode_col2:
+                            page_num = st.number_input(f"Preview Page (1 to {total_pages}):", min_value=1, max_value=total_pages, value=1, step=1, key="grid_preview_page")
+                        p_start = (int(page_num) - 1) * p_size
+                        p_end = min(p_start + p_size, len(db_qs))
+                        preview_qs = db_qs[p_start:p_end]
+                        start_preview_num = p_start + 1
+
+                for idx, q_item in enumerate(preview_qs, start_preview_num):
                     with st.container(border=True):
                         trap_tag = '<span style="font-size:0.70rem; background:#fee2e2; color:#b91c1c; font-weight:700; padding:1px 6px; border-radius:3px;">🔥 TRAP</span>' if q_item.get("trap_info", {}).get("is_trap") else ""
-                        st.markdown(f"""<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                        src_file = q_item.get("source_file", "")
+                        src_tag = f'<span style="font-size:0.70rem; background:#f1f5f9; color:#475569; font-weight:600; padding:1px 6px; border-radius:3px; margin-left:4px;">📄 {src_file[:28]}</span>' if src_file else ""
+                        st.markdown(f"""<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; flex-wrap:wrap; gap:4px;">
 <div>
 <span style="font-size:0.75rem; background:#e0e7ff; color:#3730a3; font-weight:700; padding:2px 6px; border-radius:3px; margin-right:4px;">Q{idx}</span>
 <span style="font-size:0.75rem; background:#fef3c7; color:#92400e; font-weight:600; padding:2px 6px; border-radius:3px; margin-right:4px;">🏷️ {q_item.get('topic', 'General')}</span>
 <span style="font-size:0.75rem; color:#64748b;">• {q_item.get('subject', '')}</span>
-{trap_tag}
+{trap_tag}{src_tag}
 </div>
 <div style="font-size:0.70rem; color:#94a3b8; font-weight:600;">DB #{q_item['db_id']}</div>
 </div>""", unsafe_allow_html=True)
@@ -1142,14 +1283,23 @@ elif st.session_state.screen == "batch_setup":
     active_questions = trap_questions if (st.session_state.traps_only_mode and trap_count > 0) else all_questions
     active_total = len(active_questions)
 
-    # Batch Size Selector
-    col_b1, col_b2 = st.columns([2, 1])
+    # Batch Size Selector (Supports up to 50, 100, 200, 300, All & Custom)
+    col_b1, col_b2 = st.columns([2.3, 1])
+    preset_sizes = [10, 25, 50, 100, 200, 300, "All", "Custom"]
+    current_bs = st.session_state.get("batch_size", 10)
+    if current_bs in [10, 25, 50, 100, 200, 300]:
+        default_idx = preset_sizes.index(current_bs)
+    elif current_bs >= active_total and active_total > 0:
+        default_idx = preset_sizes.index("All")
+    else:
+        default_idx = 2 if active_total >= 50 else 0
+
     with col_b1:
         batch_size_option = st.radio(
             "Select Questions Per Batch:",
-            options=[10, 20, 25, 50, "Custom"],
+            options=preset_sizes,
             horizontal=True,
-            index=0 if active_total >= 10 else 4
+            index=default_idx
         )
     with col_b2:
         if batch_size_option == "Custom":
@@ -1157,9 +1307,11 @@ elif st.session_state.screen == "batch_setup":
                 "Custom Size",
                 min_value=1,
                 max_value=max(1, active_total),
-                value=min(15, max(1, active_total))
+                value=min(max(1, current_bs), max(1, active_total))
             )
             st.session_state.batch_size = int(custom_size)
+        elif batch_size_option == "All":
+            st.session_state.batch_size = max(1, active_total)
         else:
             st.session_state.batch_size = int(batch_size_option)
 
@@ -1174,7 +1326,7 @@ elif st.session_state.screen == "batch_setup":
         batch_slice = active_questions[start_idx - 1:end_idx]
         attempted_in_batch = sum(
             1 for q in batch_slice
-            if q["question_number"] in st.session_state.user_answers
+            if q.get("uid", f"q_{q['question_number']}") in st.session_state.user_answers
         )
         status = "✨ Fresh" if attempted_in_batch == 0 else f"📝 Attempted ({attempted_in_batch}/{len(batch_slice)})"
         batch_labels.append(f"Batch {i + 1}: Questions {start_idx} – {end_idx} [{status}]")
@@ -1420,8 +1572,12 @@ elif st.session_state.screen == "quiz":
             else:
                 q_body_html = f"""<div style="font-size: 0.88rem; font-weight: 600; line-height: 1.3; color: inherit; margin: 2px 0 4px 0;">{q_text}</div>"""
 
+            source_badge_html = (
+                f'<span class="q-badge" style="background:#f1f5f9; color:#475569; margin-left:4px;">📄 {q_data.get("source_file", "")[:24]}</span>'
+                if q_data.get("source_file") else ''
+            )
             st.markdown(f"""<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px;">
-<div><span class="q-badge q-badge-indigo">Q{q_num}</span><span class="q-badge q-badge-amber">{topic}</span>{trap_badge_html}</div>
+<div><span class="q-badge q-badge-indigo">Q{q_num}</span><span class="q-badge q-badge-amber">{topic}</span>{trap_badge_html}{source_badge_html}</div>
 <div>{status_html}</div>
 </div>
 {q_body_html}""", unsafe_allow_html=True)

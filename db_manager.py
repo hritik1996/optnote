@@ -482,16 +482,25 @@ def save_parsed_questions(
             cur.execute("""
             INSERT INTO sources (user_id, file_name, file_hash, file_type, subject_id, total_questions)
             VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (file_hash) DO UPDATE SET total_questions = EXCLUDED.total_questions
+            ON CONFLICT (file_hash) DO UPDATE SET total_questions = EXCLUDED.total_questions, file_name = EXCLUDED.file_name, subject_id = EXCLUDED.subject_id
             RETURNING id;
             """, (user_id, source_name, file_hash, file_type, subject_id, len(questions)))
             source_id = cur.fetchone()[0]
         else:
-            cur.execute("""
-            INSERT OR REPLACE INTO sources (user_id, file_name, file_hash, file_type, subject_id, total_questions)
-            VALUES (?, ?, ?, ?, ?, ?);
-            """, (user_id, source_name, file_hash, file_type, subject_id, len(questions)))
-            source_id = cur.lastrowid
+            cur.execute("SELECT id FROM sources WHERE file_hash = ? LIMIT 1;", (file_hash,))
+            existing_src = cur.fetchone()
+            if existing_src:
+                source_id = existing_src[0]
+                cur.execute("""
+                UPDATE sources SET total_questions = ?, file_name = ?, subject_id = ?
+                WHERE id = ?;
+                """, (len(questions), source_name, subject_id, source_id))
+            else:
+                cur.execute("""
+                INSERT INTO sources (user_id, file_name, file_hash, file_type, subject_id, total_questions)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """, (user_id, source_name, file_hash, file_type, subject_id, len(questions)))
+                source_id = cur.lastrowid
 
         # Cache topic ids to avoid redundant queries
         topic_cache = {}
@@ -765,6 +774,48 @@ def get_all_topics_with_counts(subject_id: Optional[int] = None) -> List[Dict[st
         cur.close()
         conn.close()
 
+def get_sources_overview(subject_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Returns uploaded PDF/CSV sources with question counts, optionally filtered by subject."""
+    init_db()
+    conn = get_connection()
+    is_pg = (_ACTIVE_DB_TYPE == "postgres")
+    cur = conn.cursor()
+    try:
+        where_cond = "WHERE src.subject_id = %s" if (is_pg and subject_id) else ("WHERE src.subject_id = ?" if subject_id else "")
+        params = (subject_id,) if subject_id else ()
+
+        query = f"""
+        SELECT
+            src.id, src.file_name, src.file_type, src.subject_id,
+            COALESCE(s.name, 'General') as subject_name,
+            COUNT(q.id) as question_count,
+            src.uploaded_at
+        FROM sources src
+        LEFT JOIN subjects s ON src.subject_id = s.id
+        LEFT JOIN questions q ON src.id = q.source_id AND q.is_active = {'TRUE' if is_pg else '1'}
+        {where_cond}
+        GROUP BY src.id, src.file_name, src.file_type, src.subject_id, s.name, src.uploaded_at
+        HAVING COUNT(q.id) > 0
+        ORDER BY src.uploaded_at DESC, src.id DESC;
+        """
+        cur.execute(query, params)
+        rows = cur.fetchall()
+        result = []
+        for r in rows:
+            result.append({
+                "id": r[0],
+                "file_name": r[1],
+                "file_type": r[2],
+                "subject_id": r[3],
+                "subject_name": r[4],
+                "question_count": r[5] or 0,
+                "uploaded_at": str(r[6]) if r[6] else ""
+            })
+        return result
+    finally:
+        cur.close()
+        conn.close()
+
 def search_questions(
     query_text: str = "",
     subject_id: Optional[int] = None,
@@ -772,10 +823,11 @@ def search_questions(
     trap_only: bool = False,
     limit: int = 50,
     offset: int = 0,
-    order_by: str = "newest"
+    order_by: str = "newest",
+    source_id: Optional[int] = None
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Searches questions by keyword (English/Hindi), subject, topic, and trap filter.
+    Searches questions by keyword (English/Hindi), subject, topic, source, and trap filter.
     order_by: 'newest' (default: latest first), 'oldest' (earliest first), 'random', 'traps', 'alphabetical'.
     Returns: (list_of_questions, total_count)
     """
@@ -800,6 +852,10 @@ def search_questions(
     if topic_id:
         where_clauses.append("q.topic_id = %s" if is_pg else "q.topic_id = ?")
         params.append(topic_id)
+
+    if source_id:
+        where_clauses.append("q.source_id = %s" if is_pg else "q.source_id = ?")
+        params.append(source_id)
 
     if trap_only:
         where_clauses.append("(q.trap_info->>'is_trap')::boolean = true" if is_pg else "q.trap_info LIKE '%\"is_trap\": true%'")
@@ -831,10 +887,12 @@ def search_questions(
             q.id, q.question_text, q.question_text_hi, q.is_bilingual,
             q.options, q.correct_option, q.explanation, q.trap_info,
             q.version, s.name as subject_name, t.name as topic_name,
-            q.ai_explanation, q.ai_model, q.study_notes
+            q.ai_explanation, q.ai_model, q.study_notes,
+            COALESCE(src.file_name, '') as source_name
         FROM questions q
         LEFT JOIN subjects s ON q.subject_id = s.id
         LEFT JOIN topics t ON q.topic_id = t.id
+        LEFT JOIN sources src ON q.source_id = src.id
         WHERE {where_sql}
         ORDER BY {order_clause}
         LIMIT {'%s' if is_pg else '?'} OFFSET {'%s' if is_pg else '?'};
@@ -863,7 +921,8 @@ def search_questions(
                 "topic": r[10] or "General",
                 "ai_explanation": r[11] or "",
                 "ai_model": r[12] or "Gemini",
-                "study_notes": r[13] or ""
+                "study_notes": r[13] or "",
+                "source_file": r[14] or ""
             })
 
         return questions, total_count
