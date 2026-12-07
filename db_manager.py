@@ -26,6 +26,16 @@ PG_DATABASE = os.getenv("PGDATABASE", "mcq_bank")
 DEFAULT_GUEST_USER_ID = "00000000-0000-0000-0000-000000000001"
 DEFAULT_GUEST_USERNAME = "guest"
 
+DEFAULT_SUBJECTS = [
+    ("Computer Knowledge", "computer-knowledge", "💻", "Hardware, Software, Networking Basics, Shortcuts, MS Office"),
+    ("Professional IT Knowledge", "professional-it-knowledge", "🖥️", "DBMS, SQL, Data Structures, OS, Networking Protocols, Software Engineering, Cybersecurity"),
+    ("Banking & Financial Awareness", "financial-awareness", "🏦", "RBI, Monetary Policy, Banking Terms, Financial GK"),
+    ("English Language & Comprehension", "english-language", "📖", "Vocabulary, Spelling, Idioms, Error Spotting"),
+    ("General Studies & Static GK", "general-studies", "🌍", "History, Geography, Polity, Science, Current Affairs"),
+    ("Quantitative Aptitude", "quant-aptitude", "📐", "Arithmetic, Algebra, Data Interpretation"),
+    ("General / Mixed", "general-mixed", "⚡", "Mixed exam sets and unassigned subjects")
+]
+
 # Global connection engine type: "postgres" or "sqlite"
 _ACTIVE_DB_TYPE = "postgres"
 
@@ -206,15 +216,7 @@ def init_db():
             """, (DEFAULT_GUEST_USER_ID, DEFAULT_GUEST_USERNAME, "Guest Learner"))
 
             # Insert Default Subjects
-            default_subjects = [
-                ("Computer Knowledge", "computer-knowledge", "💻", "Hardware, Software, Networking, Shortcuts, MS Office"),
-                ("Banking & Financial Awareness", "financial-awareness", "🏦", "RBI, Monetary Policy, Banking Terms, Financial GK"),
-                ("English Language & Comprehension", "english-language", "📖", "Vocabulary, Spelling, Idioms, Error Spotting"),
-                ("General Studies & Static GK", "general-studies", "🌍", "History, Geography, Polity, Science, Current Affairs"),
-                ("Quantitative Aptitude", "quant-aptitude", "📐", "Arithmetic, Algebra, Data Interpretation"),
-                ("General / Mixed", "general-mixed", "⚡", "Mixed exam sets and unassigned subjects")
-            ]
-            for name, slug, icon, desc in default_subjects:
+            for name, slug, icon, desc in DEFAULT_SUBJECTS:
                 cur.execute("""
                 INSERT INTO subjects (name, slug, icon, description)
                 VALUES (%s, %s, %s, %s)
@@ -325,15 +327,7 @@ def init_db():
             VALUES (?, ?, ?, 'student');
             """, (DEFAULT_GUEST_USER_ID, DEFAULT_GUEST_USERNAME, "Guest Learner"))
 
-            default_subjects = [
-                ("Computer Knowledge", "computer-knowledge", "💻", "Hardware, Software, Networking, Shortcuts, MS Office"),
-                ("Banking & Financial Awareness", "financial-awareness", "🏦", "RBI, Monetary Policy, Banking Terms, Financial GK"),
-                ("English Language & Comprehension", "english-language", "📖", "Vocabulary, Spelling, Idioms, Error Spotting"),
-                ("General Studies & Static GK", "general-studies", "🌍", "History, Geography, Polity, Science, Current Affairs"),
-                ("Quantitative Aptitude", "quant-aptitude", "📐", "Arithmetic, Algebra, Data Interpretation"),
-                ("General / Mixed", "general-mixed", "⚡", "Mixed exam sets and unassigned subjects")
-            ]
-            for name, slug, icon, desc in default_subjects:
+            for name, slug, icon, desc in DEFAULT_SUBJECTS:
                 cur.execute("""
                 INSERT OR IGNORE INTO subjects (name, slug, icon, description)
                 VALUES (?, ?, ?, ?);

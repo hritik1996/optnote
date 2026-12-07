@@ -513,6 +513,7 @@ def get_subject_choices() -> List[str]:
     defaults = [
         "Banking & Financial Awareness",
         "Computer Knowledge",
+        "Professional IT Knowledge",
         "English Language & Comprehension",
         "General Studies & Static GK",
         "Quantitative Aptitude",
@@ -920,13 +921,20 @@ if st.session_state.screen == "upload":
     # Tab 3: Paste Raw Text
     with tab_text:
         st.markdown("##### Paste MCQ Text Directly")
+        avail_subjects_text = get_subject_choices()
+        custom_text_label = "➕ Custom Subject / Genre..."
         col_sub_t1, col_sub_t2 = st.columns([1.2, 1])
         with col_sub_t1:
-            text_subject = st.selectbox(
+            text_subject_choice = st.selectbox(
                 "Assign Subject / Category:",
-                ["General / Mixed", "English Language & Comprehension", "Computer Knowledge", "Banking & Financial Awareness", "General Studies & Static GK", "Quantitative Aptitude"],
+                avail_subjects_text + [custom_text_label],
                 key="text_subject_sel"
             )
+            if text_subject_choice == custom_text_label:
+                custom_text_sub = st.text_input("Enter Custom Subject / Genre Name:", placeholder="e.g. Reasoning, Current Affairs...", key="custom_text_sub_input").strip()
+                text_subject = custom_text_sub or "General / Mixed"
+            else:
+                text_subject = text_subject_choice
         with col_sub_t2:
             text_sync = st.checkbox("💾 Sync & De-duplicate to PostgreSQL", value=True, key="text_sync_check")
 
